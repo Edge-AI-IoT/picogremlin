@@ -80,12 +80,33 @@ as in the original standalone LA firmware. No hardware reset line — software r
 
 ### 1 — Toolchain
 
-| Tool | Min version | Arch Linux | Debian / Ubuntu |
-|------|-------------|------------|-----------------|
-| `arm-none-eabi-gcc` | 10+ | `sudo pacman -S arm-none-eabi-gcc` | `sudo apt install gcc-arm-none-eabi` |
-| `cmake` | 3.13 | `sudo pacman -S cmake` | `sudo apt install cmake` |
-| `make` or `ninja` | any | bundled / `sudo pacman -S ninja` | `sudo apt install ninja-build` |
-| `picotool` | any | `sudo pacman -S picotool` | build from source |
+The one-liner (installs the packages, picotool and the SDK for you):
+
+```bash
+./pg install            # prints the package command if something is missing
+./pg install --yes      # or runs it (sudo) and builds picotool if needed
+```
+
+By hand, one copy-paste per distribution:
+
+```bash
+# Ubuntu / Debian
+sudo apt install git cmake ninja-build python3 python3-venv build-essential \
+  pkg-config gcc-arm-none-eabi libnewlib-arm-none-eabi \
+  libstdc++-arm-none-eabi-newlib patch
+
+# Arch Linux
+sudo pacman -S --needed git cmake ninja python base-devel pkgconf \
+  arm-none-eabi-gcc arm-none-eabi-newlib patch
+```
+
+| Tool | Min version | Notes |
+|------|-------------|-------|
+| `arm-none-eabi-gcc` | 10+ | cross compiler for the RP2350 |
+| `cmake` | 3.13 | plus `make` or `ninja` |
+| `python3` | 3.9+ | tests and the host tools |
+| `picotool` | **2.3.0** | the distro package may be older — `./pg install --yes` builds 2.3.0 locally |
+| `openocd` | 0.12+ with RP2350 | only for the hardware tests (`./pg test`); not needed to build or flash |
 
 Verify:
 ```bash
