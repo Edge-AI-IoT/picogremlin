@@ -19,7 +19,7 @@ are preserved.
 The PicoGremlin integration layer (`picogremlin/`) and the hardware tests
 (`tests/`) are original work released under the same GPL-3.0. The host-side
 logic-analyzer tools (`la` CLI + Qt GUI) live in their own repository,
-[picogremlin-la](https://github.com/gsebik/picogremlin-la), also GPL-3.0.
+[picogremlin-la](https://github.com/Edge-AI-IoT/picogremlin-la), also GPL-3.0.
 
 License texts:
 

@@ -12,13 +12,12 @@
 #   ./pg udev install   add friendly /dev/picogremlin-<serial>-{debugprobe,
 #                       logicanalyzer} links (status | uninstall)
 #   ./pg flash          flash the firmware (auto-picks the only board; --all
-#                       flashes every attached board; logs to logs/flash_log.csv;
-#                       registers new boards in boards.csv)
+#                       flashes every attached board)
 #   ./pg selftest       flash + one-pass functional check through a wired target
-#                       fixture: USB, SWD, fixture, UART, LA (--no-flash to skip
+#                       fixture: USB, SWD, fixture, UART, LA (--no-flash skips
 #                       flashing)
 #   ./pg qualify [s..]  one board: flash -> test -> target erased -> result
-#                       recorded (default: full HIL suite; --quick: ~1 min
+#                       block (default: full HIL suite; --quick: ~1 min
 #                       selftest; --no-flash skips flashing)
 #   ./pg fixture        build the HIL target fixture (PICO_BOARD=pico2)
 #   ./pg fixture-flash  program the fixture onto the target via OpenOCD (SWD)
@@ -28,6 +27,11 @@
 #                       picogremlin-la repo (--no-gui | --dev | --ref REF |
 #                       --desktop | --uninstall are passed through)
 #   ./pg all            doctor -> build -> flash -> fixture -> fixture-flash -> test
+#
+# No board found? Hold BOOTSEL while plugging the USB in, or short the BOOT pad
+# (TP8) to any GND point while plugging in / powering on. The board then shows
+# up as 2e8a:000f and ./pg flash reprograms it — this also recovers a board that
+# was overwritten with another program.
 #
 # Environment overrides (all optional):
 #   PICO_SDK_PATH   pico-sdk checkout, >= 2.3.0      (default: ~/pico-sdk)
@@ -128,8 +132,123 @@ install_hint() {
 }
 
 # ---- board discovery / registry ----------------------------------------------
-BOARDS_CSV="$ROOT/boards.csv"
-FLASH_LOG="$ROOT/logs/flash_log.csv"
+# The board registry is a manufacturing feature: OFF by default, so a plain
+# flash leaves no record anywhere. Enable per run with `--registry [DIR]`
+# (flash/qualify/selftest) or once with PG_REGISTRY_DIR.
+PG_REGISTRY_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/picogremlin/registry"
+if [ -z "${PG_REGISTRY_DIR:-}" ] && [ -f "$PG_REGISTRY_CONF" ]; then
+  PG_REGISTRY_DIR="$(head -1 "$PG_REGISTRY_CONF")"
+fi
+PG_REGISTRY_DIR="${PG_REGISTRY_DIR:-}"
+BOARDS_CSV="${PG_REGISTRY_DIR:+$PG_REGISTRY_DIR/boards.csv}"
+FLASH_LOG="${PG_REGISTRY_DIR:+$PG_REGISTRY_DIR/flash_log.csv}"
+QUALIFY_LOG="${PG_REGISTRY_DIR:+$PG_REGISTRY_DIR/qualify_log.csv}"
+VERIFY_LOG="${PG_REGISTRY_DIR:+$PG_REGISTRY_DIR/verify_log.csv}"
+registry_on() { [ -n "$PG_REGISTRY_DIR" ]; }
+
+# Parse a leading `--registry [DIR]` flag out of "$@"; the rest lands in PG_ARGS.
+pg_take_registry() {
+  PG_ARGS=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --registry)
+        shift
+        if [ $# -gt 0 ] && [ "${1#-}" = "$1" ]; then PG_REGISTRY_DIR="$1"; shift; fi
+        [ -n "$PG_REGISTRY_DIR" ] || PG_REGISTRY_DIR="$HOME/.local/share/picogremlin/registry"
+        ;;
+      --registry=*) PG_REGISTRY_DIR="${1#--registry=}"; shift ;;
+      *) PG_ARGS+=("$1"); shift ;;
+    esac
+  done
+  if registry_on; then
+    mkdir -p "$PG_REGISTRY_DIR"
+    BOARDS_CSV="$PG_REGISTRY_DIR/boards.csv"
+    FLASH_LOG="$PG_REGISTRY_DIR/flash_log.csv"
+    QUALIFY_LOG="$PG_REGISTRY_DIR/qualify_log.csv"
+    VERIFY_LOG="$PG_REGISTRY_DIR/verify_log.csv"
+    # first use: carry the legacy in-repo records over (copied, never moved)
+    local legacy
+    for legacy in boards.csv logs/flash_log.csv logs/qualify_log.csv; do
+      if [ -f "$ROOT/$legacy" ] && [ ! -f "$PG_REGISTRY_DIR/$(basename "$legacy")" ]; then
+        cp "$ROOT/$legacy" "$PG_REGISTRY_DIR/$(basename "$legacy")" 2>/dev/null || true
+      fi
+    done
+    info "registry: $PG_REGISTRY_DIR"
+  fi
+}
+
+# Quick on-board verification of a freshly flashed board: USB identity, stock LA
+# identity (5 lines), firmware version and the capability lines. Prints
+# PASS|check|detail lines; exit 0 when everything passed.
+pg_verify_board() {  # $1 serial
+  local want
+  want="$(sed -n 's/^#define PROBE_VERSION "\(.*\)"/\1/p' picogremlin/firmware/probe/version.h | head -1)"
+  PICOGREMLIN_SERIAL="$1" python3 - "$want" <<'PY'
+import sys
+sys.path.insert(0, "tests/hardware")
+from picogremlin_hil import find_ports, SerialPort, la_frame, LA_ID_CMD
+
+want = sys.argv[1] if len(sys.argv) > 1 else ""
+fail = 0
+
+def rec(name, ok, detail=""):
+    global fail
+    print(("PASS" if ok else "FAIL") + "|" + name + "|" + detail)
+    if not ok:
+        fail = 1
+
+u, l = find_ports()
+rec("usb", bool(l), l or "no LA port (2e8a:0009 not enumerated)")
+if not l:
+    sys.exit(1)
+p = SerialPort(l, 115200)
+p.drain(0.3)
+p.write(LA_ID_CMD)
+p.flush()
+ident = p.read_until(b"CHANNELS:24", timeout=5)
+lines = ident.decode(errors="replace").strip().splitlines()
+rec("la-identity", len(lines) == 5 and lines[-1].startswith("CHANNELS:24"),
+    f"{len(lines)} line(s), last={lines[-1] if lines else '-'}")
+p.drain(0.2)
+p.write(la_frame(0x40))
+p.flush()
+caps = p.read(256, timeout=1).decode(errors="replace")
+ver = ""
+for line in caps.splitlines():
+    if line.startswith("PICOGREMLIN:"):
+        ver = line.split(":", 1)[1].strip()
+rec("firmware", ver == want, f"{ver or 'no answer'} (want {want})")
+rec("stream", "STREAM:1" in caps, "")
+rec("analog", "ANALOG:3," in caps, "")
+p.close()
+sys.exit(1 if fail else 0)
+PY
+}
+
+# Explain why no board was found and what to do about it.
+pg_no_board_help() {
+  local usb=""
+  echo
+  info "${B}What to do${Z}"
+  if ! command -v lsusb >/dev/null 2>&1; then
+    warn "lsusb is not available — check the cable and port, then ./pg doctor"
+    hint "use a data cable (not charge-only) straight into the PC, no hub"
+  elif ! usb="$(lsusb 2>/dev/null)" || ! printf '%s' "$usb" | grep -qi "2e8a:"; then
+    warn "no Raspberry Pi USB device is visible at all"
+    hint "1) data cable (not charge-only), straight into the PC, no hub"
+    hint "2) watch it appear:   dmesg -w     (then plug the board in)"
+    hint "3) still nothing: another cable/port — the board is not enumerating"
+  elif printf '%s' "$usb" | grep -qi "2e8a:000f"; then
+    ok "a board IS in BOOTSEL (2e8a:000f) — just run: ./pg flash"
+  else
+    warn "an RP device is on USB, but not as PicoGremlin (2e8a:0009) or BOOTSEL (2e8a:000f)"
+    hint "another program is probably flashed on it. Force BOOTSEL:"
+    hint "  • hold BOOTSEL while plugging the USB in, or"
+    hint "  • short the BOOT pad (TP8) to any GND point while plugging in / powering on"
+    hint "then run: ./pg flash   (it reprograms whatever is on the board)"
+  fi
+  hint "a blank board only appears in BOOTSEL — ./pg flash handles that too"
+}
 UDEV_RULES="$ROOT/udev/99-picogremlin.rules"
 UDEV_DEST=/etc/udev/rules.d/99-picogremlin.rules
 PICOGREMLIN_VID=2e8a
@@ -209,9 +328,10 @@ pg_print_boards() {
   done <<< "$1"
 }
 
-# register a board in boards.csv (append-only); prints NEW/known
+# register a board in the registry (append-only); silent unless --registry
 pg_register_board() {
   local ser="$1"
+  registry_on || return 0
   if [ -z "$(pg_board_first_seen "$ser")" ]; then
     [ -f "$BOARDS_CSV" ] || echo "chip_id,first_seen,label,notes" > "$BOARDS_CSV"
     echo "$ser,$(date +%Y-%m-%dT%H:%M:%S%z),," >> "$BOARDS_CSV"
@@ -224,6 +344,7 @@ pg_register_board() {
 # append one attempt to logs/flash_log.csv; register newly flashed boards
 pg_log_flash() {  # $1 serial, $2 result (ok|no-boot|fail), $3 mode before flash
   local ser="$1" result="$2" mode="$3"
+  registry_on || return 0
   local stamp descr fwver sha
   stamp="$(date +%Y-%m-%dT%H:%M:%S%z)"
   descr="$(git -C "$ROOT" describe --always --dirty 2>/dev/null || echo unknown)"
@@ -239,7 +360,7 @@ pg_log_flash() {  # $1 serial, $2 result (ok|no-boot|fail), $3 mode before flash
   case "$result" in
     ok)
       pg_register_board "$ser"
-      ok "logged to logs/flash_log.csv"
+      registry_on && ok "recorded in $FLASH_LOG"
       ;;
   esac
 }
@@ -303,7 +424,7 @@ cmd_doctor() {
     pg_print_boards "$boards_rows"
   else
     warn "no board found (2e8a:0009 app / 2e8a:000f BOOTSEL)"
-    hint "plug it in; a blank board shows up in BOOTSEL — ./pg flash loads the firmware"
+    pg_no_board_help
   fi
   if command -v udevadm >/dev/null; then
     if [ -f "$UDEV_DEST" ]; then ok "friendly port names installed (/dev/picogremlin-<serial>-…)"
@@ -372,7 +493,7 @@ cmd_list() {
   local rows; rows="$(pg_boards)"
   if [ -z "$rows" ]; then
     warn "no boards found (2e8a:0009 app / 2e8a:000f BOOTSEL)"
-    hint "plug a board in; a blank board shows up in BOOTSEL only"
+    pg_no_board_help
     return 0
   fi
   info "${B}Boards${Z}"
@@ -426,7 +547,11 @@ cmd_udev() {
 # is ambiguous.
 pg_pick_board() {
   local rows; rows="$(pg_boards)"
-  [ -n "$rows" ] || die "no board found (2e8a:0009 app / 2e8a:000f BOOTSEL) — plug the probe in (hold BOOTSEL on a blank board)"
+  if [ -z "$rows" ]; then
+    bad "no PicoGremlin found (2e8a:0009) and no board in BOOTSEL (2e8a:000f)"
+    pg_no_board_help
+    exit 1
+  fi
   local ser="${PICOGREMLIN_SERIAL:-}" row
   if [ -n "$ser" ]; then
     ser="${ser^^}"
@@ -479,6 +604,25 @@ pg_flash_one() {
   fi
   pg_log_flash "$ser" "$result" "$mode"
 
+  if [ "$result" = ok ] && registry_on; then
+    sleep 0.5
+    local vout vrc vres
+    set +e
+    vout="$(pg_verify_board "$ser")"
+    vrc=$?
+    set -e
+    while IFS='|' read -r st name detail; do
+      [ -n "$st" ] || continue
+      [ "$st" = PASS ] && ok "verify $name  $detail" || bad "verify $name  $detail"
+    done <<< "$vout"
+    vres=PASS; [ "$vrc" -eq 0 ] || vres=FAIL
+    [ -f "$VERIFY_LOG" ] || echo "timestamp,chip_id,result,fw_version,checks,host" > "$VERIFY_LOG"
+    printf '%s,%s,%s,%s,"%s",%s\n' "$(date +%Y-%m-%dT%H:%M:%S%z)" "$ser" "$vres" \
+      "$(sed -n 's/^#define PROBE_VERSION "\(.*\)"/\1/p' picogremlin/firmware/probe/version.h | head -1)" \
+      "$(printf '%s' "$vout" | tr '\n' ';')" "$(hostname)" >> "$VERIFY_LOG"
+    [ "$vres" = PASS ] || return 1
+  fi
+
   case "$result" in
     ok)      ok "board $ser flashed and running"; return 0 ;;
     no-boot) bad "flashed, but $ser did not re-appear as an app device — firmware may crash early"
@@ -488,17 +632,24 @@ pg_flash_one() {
 }
 
 cmd_flash() {
+  pg_take_registry "$@"
+  set -- "${PG_ARGS[@]}"
   [ -f "$UF2" ] || die "$UF2 not found — run ./pg build first"
   [ -n "$PICOTOOL_BIN" ] || die "picotool not found"
 
   if [ "${1:-}" = "--all" ]; then
     local rows; rows="$(pg_boards)"
-    [ -n "$rows" ] || die "no boards attached (2e8a:0009 app / 2e8a:000f BOOTSEL)"
+    if [ -z "$rows" ]; then
+      bad "no boards attached (2e8a:0009 app / 2e8a:000f BOOTSEL)"
+      pg_no_board_help
+      exit 1
+    fi
     local ser pid prod mode n=0 failed=0
     while IFS='|' read -r ser pid prod mode; do
       n=$((n + 1))
       pg_flash_one "$ser" "$mode" || failed=$((failed + 1))
     done <<< "$rows"
+    pg_flash_result "$n" "$failed"
     [ "$failed" -eq 0 ] || die "$failed of $n board(s) failed to flash"
     ok "$n board(s) flashed"
     return 0
@@ -513,7 +664,28 @@ cmd_flash() {
   fi
 
   pg_pick_board
-  pg_flash_one "$PG_SER" "$PG_MODE"
+  pg_flash_one "$PG_SER" "$PG_MODE" || { pg_flash_result 1 1; exit 1; }
+  pg_flash_result 1 0
+}
+
+# one compact block: what happened, where the record is, what to do next
+pg_flash_result() {  # $1 boards, $2 failed
+  local fwver
+  fwver="$(sed -n 's/^#define PROBE_VERSION "\(.*\)"/\1/p' picogremlin/firmware/probe/version.h | head -1)"
+  echo
+  info "${B}Result${Z}"
+  if [ "$2" -eq 0 ]; then
+    ok "flash: $1 board(s) programmed and running ($fwver)"
+  else
+    bad "flash: $2 of $1 board(s) failed"
+  fi
+  if registry_on; then
+    ok "record: $FLASH_LOG"
+    hint "boards: ./pg list   ·   full check: ./pg qualify --registry"
+  else
+    hint "next: ./pg qualify   (full hardware test)   ·   ./pg selftest   (1 min)"
+    hint "      add --registry to keep a manufacturing record"
+  fi
 }
 
 # quick SWD reachability check through the selected probe
@@ -538,6 +710,8 @@ pg_require_no_openocd() {
 }
 
 cmd_selftest() {
+  pg_take_registry "$@"
+  set -- "${PG_ARGS[@]}"
   local do_flash=1
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -575,11 +749,65 @@ cmd_selftest() {
   rc=${PIPESTATUS[0]}
   set -e
   local summary; summary="$(grep -E "SUMMARY:" "$log" | tail -1 || true)"
+  echo
+  info "${B}Result${Z}  board ${PG_SER}  selftest"
+  if [ "$rc" -eq 0 ]; then
+    ok "${summary:-all checks PASS}"
+    registry_on && ok "flash record: $FLASH_LOG"
+    hint "next: ./pg qualify --registry   (full HIL suites + PASS/FAIL record)"
+  else
+    bad "${summary:-failed}"
+    grep -E '^\[FAIL\]' "$log" 2>/dev/null | sed 's/^/      /' | head -8 || true
+    hint "log: $log"
+    hint "check the fixture wiring/power, then retry without reflashing: ./pg selftest --no-flash"
+  fi
   [ "$rc" -eq 0 ] || die "selftest: ${summary:-failed} (see $log)"
-  info "${B}${G}selftest: all checks PASS${Z}  $summary"
+}
+
+pg_suite_hint() {
+  case "$1" in
+    swd)         hint "swd: target power + SWCLK/SWDIO wiring; make sure no OpenOCD holds the probe" ;;
+    uart)        hint "uart: bridge wiring (GP24 TX / GP25 RX) and fixture power" ;;
+    autobaud)    hint "autobaud: patterns without a single-bit low pulse are a documented limitation (NOT SUPPORTED)" ;;
+    channels)    hint "channels: 24-wire harness/jumpers; bench pins can be excluded with PG_EXCLUDE=<ch>" ;;
+    analog)      hint "analog: ADC inputs A0-A2 = GP26-28; A12 needs the fixture PWM on an analog input" ;;
+    bridge)      hint "bridge: nothing else may hold /dev/ttyACM1 (fuser -v /dev/ttyACM1)" ;;
+    concurrency) hint "concurrency: needs both the SWD target and the LA fixture" ;;
+    selftest)    hint "selftest: fixture wiring + power (tests/hardware/README.md)" ;;
+    la|stream|continuous|edge|measure|range|compat)
+                 hint "$1: fixture signal wiring (GP16/GP17) and the fixture flash" ;;
+    *)           hint "$1: see the log" ;;
+  esac
+}
+
+# the PASS/FAIL block: what passed, what failed, where, what to do
+pg_qualify_result() {  # $1 PASS/FAIL, $2 log, $3 cleared(0|1)
+  local result="$1" qlog="$2" cleared="$3" line name fwver badn=0
+  fwver="$(sed -n 's/^#define PROBE_VERSION "\(.*\)"/\1/p' picogremlin/firmware/probe/version.h | head -1)"
+  echo
+  info "${B}Result${Z}  board ${PG_SER}  firmware ${fwver:-unknown}"
+  while IFS= read -r line; do
+    case "$line" in
+      "  ✓ "*) ok "${line#  ✓ }" ;;
+      "  ✗ "*) bad "${line#  ✗ }"; badn=$((badn+1)) ;;
+    esac
+  done < <(grep -E '^  (✓|✗) ' "$qlog" || true)
+  if [ "$cleared" = 1 ]; then ok "target cleared"; else warn "target NOT cleared"; fi
+  registry_on && ok "record: $QUALIFY_LOG"
+  if [ "$result" = PASS ]; then
+    info "${B}${G}qualified${Z} ${PG_SER}: all checks PASS"
+  else
+    bad "qualified ${PG_SER}: ${badn} group(s) failed"
+    hint "log: $qlog"
+    while IFS= read -r name; do pg_suite_hint "$name"; done < <(
+      grep -E '^  ✗ ' "$qlog" | sed -E 's/^  ✗ ([^:]+):.*/\1/' | sort -u)
+    hint "rerun just the failing ones: ./pg test <name>   (or ./pg qualify --no-flash)"
+  fi
 }
 
 cmd_qualify() {
+  pg_take_registry "$@"
+  set -- "${PG_ARGS[@]}"
   local do_flash=1 quick=0
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -641,23 +869,18 @@ cmd_qualify() {
   fi
 
   local result=PASS; [ "$rc" -eq 0 ] || result=FAIL
-  local fwver qcsv="logs/qualify_log.csv"
+  local fwver
   fwver="$(sed -n 's/^#define PROBE_VERSION "\(.*\)"/\1/p' "$ROOT/picogremlin/firmware/probe/version.h" | head -1)"
-  [ -f "$qcsv" ] || echo "timestamp,chip_id,result,suites,fw_version,git,host,user,log" > "$qcsv"
-  printf '%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
-    "$(date +%Y-%m-%dT%H:%M:%S%z)" "$PG_SER" "$result" "${suites[*]}" "${fwver:-unknown}" \
-    "$(git -C "$ROOT" describe --always --dirty 2>/dev/null || echo unknown)" \
-    "$(hostname)" "${USER:-}" "$qlog" >> "$qcsv"
-
-  if [ "$result" = PASS ]; then
-    if [ "$cleared" = 1 ]; then
-      info "${B}${G}qualified${Z} $PG_SER: test PASS — target cleared, probe running $UF2"
-    else
-      info "${B}${G}qualified${Z} $PG_SER: test PASS — target NOT cleared (see warning), probe running $UF2"
-    fi
-  else
-    die "qualify FAIL for $PG_SER — see $qlog (result recorded, target cleared: $([ "$cleared" = 1 ] && echo yes || echo no))"
+  if registry_on; then
+    [ -f "$QUALIFY_LOG" ] || echo "timestamp,chip_id,result,suites,fw_version,git,host,user,log" > "$QUALIFY_LOG"
+    printf '%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
+      "$(date +%Y-%m-%dT%H:%M:%S%z)" "$PG_SER" "$result" "${suites[*]}" "${fwver:-unknown}" \
+      "$(git -C "$ROOT" describe --always --dirty 2>/dev/null || echo unknown)" \
+      "$(hostname)" "${USER:-}" "$qlog" >> "$QUALIFY_LOG"
   fi
+
+  pg_qualify_result "$result" "$qlog" "$cleared"
+  [ "$result" = PASS ] || die "qualify FAIL for $PG_SER — see $qlog"
 }
 
 # erase the target's flash and leave it running blank (jig cleanup);
@@ -745,7 +968,7 @@ cmd_tools() {
         info "using the sibling checkout: $sibling"
         "$sibling" "$@"
       else
-        local url="https://raw.githubusercontent.com/gsebik/picogremlin-la/main/install.sh"
+        local url="https://raw.githubusercontent.com/Edge-AI-IoT/picogremlin-la/main/install.sh"
         info "installing the host tools from $url"
         curl -fsSL "$url" | bash -s -- "$@"
       fi

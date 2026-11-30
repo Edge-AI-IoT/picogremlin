@@ -20,7 +20,7 @@ guidance.
 ## Quick start
 
 ```bash
-git clone --recurse-submodules https://github.com/gsebik/picogremlin.git
+git clone --recurse-submodules https://github.com/Edge-AI-IoT/picogremlin.git
 cd picogremlin
 ./pg install     # submodules + pico-sdk 2.3.1 + build  ->  build/picogremlin.uf2
 ./pg flash       # flash the probe (with it plugged in)
@@ -117,7 +117,7 @@ git -C ~/pico-sdk submodule update --init
 ### 3 — Clone this repo
 
 ```bash
-git clone --recurse-submodules https://github.com/gsebik/picogremlin.git
+git clone --recurse-submodules https://github.com/Edge-AI-IoT/picogremlin.git
 cd picogremlin
 ```
 
@@ -215,11 +215,11 @@ The manual steps below still work and document what `pg` runs under the hood.
 ## Host tools (`la` CLI + GUI)
 
 The host-side logic-analyzer tools live in their own repository,
-[picogremlin-la](https://github.com/gsebik/picogremlin-la). Install them with
+[picogremlin-la](https://github.com/Edge-AI-IoT/picogremlin-la). Install them with
 `./pg tools install` or directly:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/gsebik/picogremlin-la/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Edge-AI-IoT/picogremlin-la/main/install.sh | bash
 curl -fsSL .../install.sh | bash -s -- --no-gui   # CLI only (no Qt)
 
 la info                                # probe identity (stock reply + PicoGremlin extras)
@@ -262,7 +262,7 @@ can check the analog side of a lab circuit:
   inputs (1 channel = 250 kS/s, 3 channels ≈ 83 kS/s each; the ADC conversion
   needs ~192 cycles at 48 MHz, so higher requests are clamped);
 - one-shot captures, gapless streaming and level triggering, driven from the
-  host tools ([picogremlin-la](https://github.com/gsebik/picogremlin-la)):
+  host tools ([picogremlin-la](https://github.com/Edge-AI-IoT/picogremlin-la)):
   `la acap`, `la astream`, `la acheck` and the GUI's **analog** tab;
 - wire protocol: [`docs/LA_PROTOCOL.md`](docs/LA_PROTOCOL.md).
 
@@ -308,12 +308,18 @@ physical button press.
 
 ### Method B — BOOTSEL drag and drop recovery
 
-1. Hold **BOOTSEL** while connecting USB (or press BOOTSEL + RESET on boards that have it)
-2. A drive named `RP2350` mounts on your computer
-3. Copy `build/picogremlin.uf2` onto the drive — it flashes and reboots automatically
+Use this when the board no longer answers `picotool` — for example after another
+program was flashed onto it by accident.
 
-Use this recovery method if the runtime-reset interface is unavailable, such as
-after flashing incompatible firmware.
+1. Force BOOTSEL:
+   - hold **BOOTSEL** while connecting USB (or BOOTSEL + RESET on boards that have it), or
+   - if the button is not reachable, **short the BOOT pad (TP8) to any GND point**
+     while plugging the USB in or powering the board on
+2. The board appears as `2e8a:000f` and a drive named `RP2350` mounts on your computer
+3. Copy `build/picogremlin.uf2` onto the drive — or simply run `./pg flash`
+
+`./pg flash` detects the BOOTSEL board by its OTP serial and reprograms it, so a
+board that was overwritten comes back as a PicoGremlin in one step.
 
 ### Method C — openocd via another probe
 

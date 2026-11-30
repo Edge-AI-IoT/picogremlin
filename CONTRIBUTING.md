@@ -13,7 +13,7 @@ Install Git, CMake 3.13 or newer, `patch`, an ARM bare-metal toolchain
 submodules, and set `PICO_SDK_PATH` to that checkout.
 
 ```bash
-git clone --recurse-submodules https://github.com/gsebik/picogremlin.git
+git clone --recurse-submodules https://github.com/Edge-AI-IoT/picogremlin.git
 cd picogremlin
 git submodule update --init --recursive
 git -C "$PICO_SDK_PATH" submodule update --init
