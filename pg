@@ -83,12 +83,19 @@ UF2="$BUILD_DIR/picogremlin.uf2"
 FIXTURE_ELF="$FIXTURE_DIR/build/target_fixture.elf"
 
 sdk_has_usb_reset() { [ -f "$PICO_SDK_PATH/src/rp2_common/pico_usb_reset/include/pico/usb_reset.h" ]; }
+sdk_has_submodules() { [ -f "$PICO_SDK_PATH/lib/tinyusb/src/tusb.c" ]; }
+pg_fix_sdk_submodules() {
+  [ -d "$PICO_SDK_PATH/.git" ] || { hint "$PICO_SDK_PATH is not a git checkout — re-clone it (./pg setup)"; return 1; }
+  info "Fetching the SDK's submodules (tinyusb, mbedtls, …)"
+  git -C "$PICO_SDK_PATH" submodule update --init --recursive >/dev/null 2>&1 \
+    && ok "SDK submodules present" || { bad "SDK submodule update failed"; return 1; }
+}
 
 detect_picotool_dir() {
   if [ -n "${PICOTOOL_DIR:-}" ]; then echo "$PICOTOOL_DIR"; return; fi
   local best="" d
   for d in $(ls -d "$HOME"/.pico-sdk/picotool/*/picotool \
-                   "$HOME"/.local/share/picogremlin/picotool/*/picotool \
+                   "$HOME"/.local/share/picogremlin/picotool/*/lib/cmake/picotool \
                    2>/dev/null | sort -V || true); do
     [ -f "$d/picotoolConfig.cmake" ] && best="$d"
   done
@@ -96,8 +103,14 @@ detect_picotool_dir() {
 }
 detect_picotool_bin() {
   if [ -n "${PICOTOOL:-}" ]; then echo "$PICOTOOL"; return; fi
-  local dir; dir="$(detect_picotool_dir)"
-  if [ -n "$dir" ] && [ -x "$dir/picotool" ]; then echo "$dir/picotool"; return; fi
+  local dir b root
+  dir="$(detect_picotool_dir)"
+  if [ -n "$dir" ]; then
+    root="$(cd "$dir/../../.." 2>/dev/null && pwd || true)"   # <prefix>/lib/cmake/picotool -> <prefix>
+    for b in "$dir/picotool" "$root/bin/picotool"; do
+      [ -n "$b" ] && [ -x "$b" ] && { echo "$b"; return; }
+    done
+  fi
   command -v picotool 2>/dev/null || true
 }
 detect_openocd() {
@@ -127,9 +140,9 @@ cmake_common=(-DPICO_SDK_PATH="$PICO_SDK_PATH")
 
 # ---- dependency bootstrap ----------------------------------------------------
 # The packages a fresh machine needs (checked by ./pg install and ./pg doctor).
-PG_PKGS_PACMAN="git cmake ninja python base-devel pkgconf arm-none-eabi-gcc arm-none-eabi-newlib patch"
-PG_PKGS_APT="git cmake ninja-build python3 python3-venv build-essential pkg-config gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib patch"
-PG_PKGS_DNF="git cmake ninja-build python3 gcc gcc-c++ make pkgconf arm-none-eabi-gcc-cs arm-none-eabi-newlib patch"
+PG_PKGS_PACMAN="git cmake ninja python base-devel pkgconf libusb arm-none-eabi-gcc arm-none-eabi-newlib patch"
+PG_PKGS_APT="git cmake ninja-build python3 python3-venv build-essential pkg-config libusb-1.0-0-dev gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib patch"
+PG_PKGS_DNF="git cmake ninja-build python3 gcc gcc-c++ make pkgconf libusbx-devel arm-none-eabi-gcc-cs arm-none-eabi-newlib patch"
 
 pg_pkg_install_cmd() {   # the command that installs the build dependencies here
   local sudo=""
@@ -184,10 +197,18 @@ pg_picotool_ok() {
 pg_build_picotool() {    # $1 = 1 to actually build
   local root="$HOME/.local/share/picogremlin/picotool"
   local dest="$root/2.3.0" src="$root/src-2.3.0"
-  [ -x "$dest/picotool/picotool" ] && { PICOTOOL_DIR="$dest/picotool"; PICOTOOL_BIN="$dest/picotool/picotool"; return 0; }
+  if [ -x "$dest/bin/picotool" ] && [ -f "$dest/lib/cmake/picotool/picotoolConfig.cmake" ]; then
+    PICOTOOL_DIR="$dest/lib/cmake/picotool"
+    PICOTOOL_BIN="$dest/bin/picotool"
+    return 0
+  fi
   if [ "${1:-0}" != 1 ]; then
     hint "picotool >= 2.3.0 is required (found: ${PICOTOOL_BIN:-none})"
     hint "or:  ./pg install --yes   (builds picotool 2.3.0 into $dest)"
+    return 1
+  fi
+  if [ ! -d "$PICO_SDK_PATH" ]; then
+    hint "picotool is built against the Pico SDK — run ./pg setup first (or ./pg install)"
     return 1
   fi
   info "Building picotool 2.3.0 into $dest (a couple of minutes)"
@@ -196,14 +217,32 @@ pg_build_picotool() {    # $1 = 1 to actually build
     git clone -q --depth 1 --branch 2.3.0 --recurse-submodules \
       https://github.com/raspberrypi/picotool.git "$src" || { bad "picotool clone failed"; return 1; }
   fi
-  cmake -S "$src" -B "$src/build" -DCMAKE_BUILD_TYPE=Release \
-        -DCMAKE_INSTALL_PREFIX="$dest" >/dev/null 2>&1 || { bad "picotool configure failed"; return 1; }
-  cmake --build "$src/build" -j"$(nproc)" >/dev/null 2>&1 || { bad "picotool build failed"; return 1; }
-  cmake --install "$src/build" >/dev/null 2>&1 || { bad "picotool install failed"; return 1; }
-  PICOTOOL_DIR="$dest/picotool"
-  PICOTOOL_BIN="$dest/picotool/picotool"
-  [ -x "$PICOTOOL_BIN" ] && { ok "picotool 2.3.0 built"; return 0; }
+  local log="$root/build.log"
+  if ! cmake -S "$src" -B "$src/build" -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX="$dest" -DPICO_SDK_PATH="$PICO_SDK_PATH" >"$log" 2>&1; then
+    bad "picotool configure failed"
+    tail -5 "$log" | sed 's/^/      /' >&2
+    hint "usually a missing USB dev package: apt install libusb-1.0-0-dev / pacman -S libusb"
+    hint "full log: $log"
+    return 1
+  fi
+  if ! cmake --build "$src/build" -j"$(nproc)" >>"$log" 2>&1; then
+    bad "picotool build failed"
+    tail -5 "$log" | sed 's/^/      /' >&2
+    hint "full log: $log"
+    return 1
+  fi
+  if ! cmake --install "$src/build" >>"$log" 2>&1; then
+    bad "picotool install failed"; tail -5 "$log" | sed 's/^/      /' >&2; return 1
+  fi
+  if [ -x "$dest/bin/picotool" ] && [ -f "$dest/lib/cmake/picotool/picotoolConfig.cmake" ]; then
+    PICOTOOL_DIR="$dest/lib/cmake/picotool"
+    PICOTOOL_BIN="$dest/bin/picotool"
+    ok "picotool 2.3.0 built"
+    return 0
+  fi
   bad "picotool built but the binary was not found"
+  hint "looked for $dest/bin/picotool and $dest/lib/cmake/picotool/picotoolConfig.cmake"
   return 1
 }
 
@@ -541,7 +580,10 @@ cmd_setup() {
   info "Set this for future shells:  export PICO_SDK_PATH=$PICO_SDK_PATH"
 }
 
-require_sdk() { sdk_has_usb_reset || die "PICO_SDK_PATH=$PICO_SDK_PATH lacks pico_usb_reset (need pico-sdk >= 2.3.0). Run ./pg setup or ./pg doctor."; }
+require_sdk() {
+  sdk_has_usb_reset || die "PICO_SDK_PATH=$PICO_SDK_PATH lacks pico_usb_reset (need pico-sdk >= 2.3.0). Run ./pg setup or ./pg doctor."
+  sdk_has_submodules || die "PICO_SDK_PATH=$PICO_SDK_PATH is missing its submodules (tinyusb, …). Fix: git -C $PICO_SDK_PATH submodule update --init --recursive   (or ./pg install)"
+}
 
 use_sdk_path() {  # re-point PICO_SDK_PATH (and cmake args) to $1
   PICO_SDK_PATH="$1"; export PICO_SDK_PATH
@@ -562,7 +604,22 @@ cmd_install() {
   info "${B}[1/5] Build dependencies${Z}"
   pg_install_deps "$yes" || die "install the build dependencies shown above, then re-run ./pg install"
 
-  info "${B}[2/5] picotool (>= 2.3.0)${Z}"
+  info "${B}[2/5] Submodules${Z}"
+  git submodule update --init --recursive
+  ok "submodules initialized"
+
+  info "${B}[3/5] Pico SDK (2.3.1)${Z}"
+  if sdk_has_usb_reset; then ok "usable SDK at $PICO_SDK_PATH"
+  else
+    if [ "$PICO_SDK_PATH" != "$HOME/pico-sdk" ]; then
+      warn "PICO_SDK_PATH=$PICO_SDK_PATH is older than 2.3.0; bootstrapping $HOME/pico-sdk instead"
+      use_sdk_path "$HOME/pico-sdk"
+    fi
+    cmd_setup
+  fi
+  if ! sdk_has_submodules; then pg_fix_sdk_submodules || die "the Pico SDK needs its submodules"; fi
+
+  info "${B}[4/5] picotool (>= 2.3.0)${Z}"
   if pg_picotool_ok; then
     ok "picotool $("$PICOTOOL_BIN" version 2>/dev/null | head -1 || true) ($PICOTOOL_BIN)"
   else
@@ -571,20 +628,6 @@ cmd_install() {
     PICOTOOL_BIN="$(detect_picotool_bin)"
     cmake_common=(-DPICO_SDK_PATH="$PICO_SDK_PATH")
     [ -n "$PICOTOOL_DIR" ] && cmake_common+=(-Dpicotool_DIR="$PICOTOOL_DIR")
-  fi
-
-  info "${B}[3/5] Submodules${Z}"
-  git submodule update --init --recursive
-  ok "submodules initialized"
-
-  info "${B}[4/5] Pico SDK (2.3.1)${Z}"
-  if sdk_has_usb_reset; then ok "usable SDK at $PICO_SDK_PATH"
-  else
-    if [ "$PICO_SDK_PATH" != "$HOME/pico-sdk" ]; then
-      warn "PICO_SDK_PATH=$PICO_SDK_PATH is older than 2.3.0; bootstrapping $HOME/pico-sdk instead"
-      use_sdk_path "$HOME/pico-sdk"
-    fi
-    cmd_setup
   fi
 
   info "${B}[5/5] Environment check + build${Z}"
