@@ -967,7 +967,7 @@ cmd_tools() {
         info "using the sibling checkout: $sibling"
         "$sibling" "$@"
       else
-        local url="https://raw.githubusercontent.com/Edge-AI-IoT/picogremlin-la/main/install.sh"
+        local url="https://raw.githubusercontent.com/gsebik/picogremlin-la/main/install.sh"
         info "installing the host tools from $url"
         curl -fsSL "$url" | bash -s -- "$@"
       fi

@@ -215,11 +215,11 @@ The manual steps below still work and document what `pg` runs under the hood.
 ## Host tools (`la` CLI + GUI)
 
 The host-side logic-analyzer tools live in their own repository,
-[picogremlin-la](https://github.com/Edge-AI-IoT/picogremlin-la). Install them with
+[picogremlin-la](https://github.com/gsebik/picogremlin-la). Install them with
 `./pg tools install` or directly:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Edge-AI-IoT/picogremlin-la/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/gsebik/picogremlin-la/main/install.sh | bash
 curl -fsSL .../install.sh | bash -s -- --no-gui   # CLI only (no Qt)
 
 la info                                # probe identity (stock reply + PicoGremlin extras)
@@ -262,7 +262,7 @@ can check the analog side of a lab circuit:
   inputs (1 channel = 250 kS/s, 3 channels ≈ 83 kS/s each; the ADC conversion
   needs ~192 cycles at 48 MHz, so higher requests are clamped);
 - one-shot captures, gapless streaming and level triggering, driven from the
-  host tools ([picogremlin-la](https://github.com/Edge-AI-IoT/picogremlin-la)):
+  host tools ([picogremlin-la](https://github.com/gsebik/picogremlin-la)):
   `la acap`, `la astream`, `la acheck` and the GUI's **analog** tab;
 - wire protocol: [`docs/LA_PROTOCOL.md`](docs/LA_PROTOCOL.md).
 
