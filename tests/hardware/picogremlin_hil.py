@@ -388,9 +388,11 @@ def la_capture(port, channels, frequency, pre, post, trigger_type=0,
     if len(head) < 4:
         head += port.read(4 - len(head), timeout=10)
         if len(head) < 4:
+            la_recover(port)          # cancel the armed capture so the next command works
             return {"ok": False, "response": "timeout waiting for data"}
     count = struct.unpack("<I", head[0:4])[0]
     if count == 0 or count > 400000:
+        la_recover(port)
         return {"ok": False, "response": f"bad count {count}", "count": count}
     width = 1 if mode == 0 else (2 if mode == 1 else 4)
     total = count * width + 1   # samples + timestamp byte (already have 4 count bytes)
@@ -407,6 +409,7 @@ def la_capture(port, channels, frequency, pre, post, trigger_type=0,
         head += chunk
         need = total - (len(head) - 4)
     if need > 0:
+        la_recover(port)
         return {"ok": False, "response": "timeout", "count": count,
                 "got": len(head) - 4, "want": total}
     samples_raw = head[4:4 + count * width]
