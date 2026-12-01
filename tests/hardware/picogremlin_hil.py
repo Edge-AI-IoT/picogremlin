@@ -367,7 +367,7 @@ def la_capture(port, channels, frequency, pre, post, trigger_type=0,
     (it is dropped when la_bridge_connected() is momentarily false), so the
     parser tolerates both cases.
     """
-    drain_quiet(port, quiet=0.15, max_time=max(0.5, drain))
+    la_recover(port)          # heal a capture/stream left over by an earlier run
     mode = 2 if max(channels) >= 16 else (1 if max(channels) >= 8 else 0)
     req = la_build_capture_request(trigger_type, trigger, inverted,
                                    trigger_value, channels, frequency,

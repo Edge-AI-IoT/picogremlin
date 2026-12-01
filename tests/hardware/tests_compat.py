@@ -28,6 +28,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from picogremlin_hil import (  # noqa: E402
+    la_recover,
     SerialPort, find_ports, la_frame, la_build_capture_request, la_capture,
 )
 
@@ -64,6 +65,7 @@ def main():
 
     _uart, la = find_ports()
     lp = SerialPort(la, 115200)
+    la_recover(lp)
     rd = LineReader(lp)
 
     def cmd(code, payload=b"", nlines=1):

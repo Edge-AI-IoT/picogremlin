@@ -29,6 +29,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from picogremlin_hil import (  # noqa: E402
+    la_recover,
     SerialPort, find_ports, la_frame, la_build_capture_request, la_capture,
     fix_identity, fix_configure,
 )
@@ -202,6 +203,7 @@ def main():
 
     uart, la = find_ports()
     lp = SerialPort(la, 115200)
+    la_recover(lp)
 
     # ---- A1 capability -----------------------------------------------------
     caps = pg_caps(lp)
