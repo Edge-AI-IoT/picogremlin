@@ -1182,10 +1182,20 @@ cmd_qualify() {
   fi
 
   export PICOGREMLIN_SERIAL="$PG_SER"
+  if [ -z "$OPENOCD_BIN" ]; then
+    die "qualify needs OpenOCD for the SWD jig check, but it is not installed.
+  install it:  ./pg install --with-tests        (OpenOCD + cross GDB)
+  or:          sudo apt install openocd gdb-multiarch   /   sudo pacman -S openocd
+The probe itself is fine — ./pg flash already verified it."
+  fi
   info "Jig check: SWD through $PG_SER"
   if pg_swd_ready; then ok "target fixture answers over SWD"
   else
-    die "target fixture does not answer over SWD — check its power/wiring, then rerun: ./pg qualify --no-flash"
+    die "the target fixture does not answer over SWD. Check:
+  - is a target board wired to the probe?  SWCLK = GP23, SWDIO = GP29, plus 3V3 and GND
+  - is that target powered?
+  - is our fixture programmed on it?  ./pg fixture && ./pg fixture-flash
+then rerun: ./pg qualify --no-flash   (or just ./pg flash for the probe alone)"
   fi
 
   local qlog="logs/qualify-$PG_SER.log" rc=0
