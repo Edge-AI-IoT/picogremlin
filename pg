@@ -162,6 +162,17 @@ pg_libusb_ok() {
   [ -f /usr/include/libusb-1.0/libusb.h ] || [ -f /usr/local/include/libusb-1.0/libusb.h ]
 }
 
+pg_tests_install_cmd() {   # optional: OpenOCD (SWD tests) + a cross GDB
+  local sudo=""
+  [ "$(id -u)" = 0 ] || sudo="sudo "
+  case "$PM" in
+    pacman) echo "${sudo}pacman -S --needed openocd arm-none-eabi-gdb" ;;
+    apt-get) echo "${sudo}apt-get install -y openocd gdb-multiarch" ;;
+    dnf)    echo "${sudo}dnf install -y openocd arm-none-eabi-gdb" ;;
+    *)      echo "" ;;
+  esac
+}
+
 pg_missing_cmds() {      # binaries the build needs
   local c missing=()
   for c in cmake arm-none-eabi-gcc git python3 patch pkg-config; do
@@ -455,6 +466,8 @@ pg_no_board_help() {
 }
 UDEV_RULES="$ROOT/udev/99-picogremlin.rules"
 UDEV_DEST=/etc/udev/rules.d/99-picogremlin.rules
+PICOTOOL_UDEV="$ROOT/udev/99-picotool.rules"
+PICOTOOL_UDEV_DEST=/etc/udev/rules.d/99-picotool.rules
 PICOGREMLIN_VID=2e8a
 
 # Attached boards, one line each: serial|pid|product|mode
@@ -666,17 +679,29 @@ use_sdk_path() {  # re-point PICO_SDK_PATH (and cmake args) to $1
 }
 
 cmd_install() {
-  local yes=0
+  local yes=0 with_tests=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --yes|-y) yes=1 ;;
-      *) die "unknown ./pg install option '$1' (only --yes)" ;;
+      --with-tests) with_tests=1 ;;
+      *) die "unknown ./pg install option '$1' (only --yes, --with-tests)" ;;
     esac
     shift
   done
 
   info "${B}[1/5] Build dependencies${Z}"
   pg_install_deps "$yes" || die "install the build dependencies shown above, then re-run ./pg install"
+  if [ "$with_tests" = 1 ]; then
+    local tcmd; tcmd="$(pg_tests_install_cmd)"
+    if [ -z "$tcmd" ]; then
+      hint "install OpenOCD + a cross GDB with your package manager (for ./pg test)"
+    elif [ "$yes" = 1 ]; then
+      info "Installing test tools (OpenOCD, cross GDB)"
+      eval "$tcmd" || warn "test-tool install failed — ./pg test will need openocd/gdb"
+    else
+      hint "for the hardware tests: $tcmd"
+    fi
+  fi
 
   info "${B}[2/5] Submodules${Z}"
   git submodule update --init --recursive
@@ -703,6 +728,16 @@ cmd_install() {
     PICOTOOL_BIN="$(detect_picotool_bin)"
     cmake_common=(-DPICO_SDK_PATH="$PICO_SDK_PATH")
     [ -n "$PICOTOOL_DIR" ] && cmake_common+=(-Dpicotool_DIR="$PICOTOOL_DIR")
+  fi
+
+  if [ ! -f "$PICOTOOL_UDEV_DEST" ]; then
+    warn "USB access rule not installed — picotool cannot flash without it"
+    if [ "$yes" = 1 ]; then
+      cmd_udev install || warn "could not install the udev rules — run ./pg udev install yourself"
+    else
+      hint "install it now (needs sudo): ./pg udev install"
+      hint "or re-run: ./pg install --yes"
+    fi
   fi
 
   info "${B}[5/5] Environment check + build${Z}"
@@ -750,6 +785,11 @@ cmd_udev() {
         warn "not installed ($UDEV_DEST)"
         hint "install with: ./pg udev install   (needs sudo)"
       fi
+      if [ -f "$PICOTOOL_UDEV_DEST" ]; then ok "$PICOTOOL_UDEV_DEST (USB access for flashing)"
+      else
+        warn "USB access rule not installed ($PICOTOOL_UDEV_DEST) — picotool cannot flash without it"
+        hint "install with: ./pg udev install   (needs sudo), then replug the board"
+      fi
       local l any=0
       for l in /dev/picogremlin-*; do
         [ -e "$l" ] || continue
@@ -763,16 +803,22 @@ cmd_udev() {
       command -v udevadm >/dev/null || die "udevadm not found — friendly names are a udev/systemd feature"
       info "Installing $(basename "$UDEV_RULES") -> $UDEV_DEST"
       sudo install -m644 "$UDEV_RULES" "$UDEV_DEST"
+      if [ -f "$PICOTOOL_UDEV" ]; then
+        info "Installing $(basename "$PICOTOOL_UDEV") -> $PICOTOOL_UDEV_DEST  (USB access)"
+        sudo install -m644 "$PICOTOOL_UDEV" "$PICOTOOL_UDEV_DEST"
+      fi
       sudo udevadm control --reload-rules
       sudo udevadm trigger --subsystem-match=tty --action=add
+      sudo udevadm trigger --subsystem-match=usb --action=add
       sleep 1
       cmd_udev status
       ;;
     uninstall)
-      sudo rm -f "$UDEV_DEST"
+      sudo rm -f "$UDEV_DEST" "$PICOTOOL_UDEV_DEST"
       sudo udevadm control --reload-rules
       sudo udevadm trigger --subsystem-match=tty --action=add
-      ok "removed $UDEV_DEST"
+      sudo udevadm trigger --subsystem-match=usb --action=add
+      ok "removed $UDEV_DEST and $PICOTOOL_UDEV_DEST"
       ;;
     *) die "unknown udev subcommand '$sub' (status | install | uninstall)" ;;
   esac
@@ -833,6 +879,16 @@ pg_flash_one() {
     hint "it was built without libusb. Fix: sudo apt install libusb-1.0-0-dev && ./pg install --yes"
     hint "(or set \$PICOTOOL to a full picotool build)"
     return 1
+  fi
+  if [ "$mode" = BOOTSEL ]; then
+    local pre
+    pre="$("$PICOTOOL_BIN" info -f 2>&1 || true)"
+    if printf '%s' "$pre" | grep -qi "no accessible"; then
+      bad "picotool cannot access the BOOTSEL device — USB permissions"
+      hint "install the USB access rule:  ./pg udev install   (needs sudo), then replug the board"
+      hint "or run once as root: sudo $PICOTOOL_BIN load -u -v -x --ser $ser $UF2"
+      return 1
+    fi
   fi
   info "Flashing ${B}$ser${Z} ($mode) with $UF2"
   if "${args[@]}"; then
