@@ -416,7 +416,11 @@ u, l = find_ports()
 rec("usb", bool(l), l or "no LA port (2e8a:0009 not enumerated)")
 if not l:
     sys.exit(1)
-p = SerialPort(l, 115200)
+try:
+    p = SerialPort(l, 115200)
+except PermissionError:
+    rec("serial-port", False, f"{l} not writable — udev rule / dialout group missing")
+    sys.exit(1)
 p.drain(0.3)
 p.write(LA_ID_CMD)
 p.flush()
@@ -927,7 +931,10 @@ pg_flash_one() {
     printf '%s,%s,%s,%s,"%s",%s\n' "$(date +%Y-%m-%dT%H:%M:%S%z)" "$ser" "$vres" \
       "$(sed -n 's/^#define PROBE_VERSION "\(.*\)"/\1/p' picogremlin/firmware/probe/version.h | head -1)" \
       "$(printf '%s' "$vout" | tr '\n' ';')" "$(hostname)" >> "$VERIFY_LOG"
-    [ "$vres" = PASS ] || return 1
+    if [ "$vres" != PASS ]; then
+      bad "flashed, but the on-board verification failed (see the checks above)"
+      return 1
+    fi
   fi
 
   case "$result" in
@@ -1136,7 +1143,7 @@ cmd_qualify() {
   if [ "$do_flash" = 1 ]; then
     [ -f "$UF2" ] || die "$UF2 not found — run ./pg build first"
     [ -n "$PICOTOOL_BIN" ] || die "picotool not found"
-    pg_flash_one "$PG_SER" "$PG_MODE" || die "qualify aborted: flash failed"
+    pg_flash_one "$PG_SER" "$PG_MODE" || die "qualify aborted: flashing or the on-board verification failed"
   else
     pg_register_board "$PG_SER"
   fi
