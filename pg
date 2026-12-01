@@ -325,6 +325,33 @@ pg_check_submodules() {
   return 0
 }
 
+# The group that owns /dev/ttyACM* on this distribution (dialout, or uucp on Arch).
+pg_serial_group() {
+  local g
+  for g in dialout uucp; do getent group "$g" >/dev/null 2>&1 && { echo "$g"; return; }; done
+}
+
+# Make sure the user is in that group. $1 = 1 to add it with sudo.
+pg_ensure_serial_group() {
+  local g; g="$(pg_serial_group)"
+  [ -n "$g" ] || return 0
+  if id -nG 2>/dev/null | tr ' ' '\n' | grep -qx "$g"; then
+    ok "user is in the '$g' group"
+    return 0
+  fi
+  if [ "${1:-0}" = 1 ]; then
+    info "Adding $USER to the '$g' group (serial-port access)"
+    if sudo usermod -aG "$g" "$USER"; then
+      ok "added to '$g' — log out and back in for new sessions to pick it up"
+      hint "(the udev rule already grants access now, so no need to wait)"
+      return 0
+    fi
+    warn "could not add $USER to '$g'"
+  fi
+  hint "for serial access: sudo usermod -aG $g $USER   (then log out and back in)"
+  return 1
+}
+
 # ---- fix hints ---------------------------------------------------------------
 hint() { printf '      %s↳ %s%s\n' "$C" "$*" "$Z"; }
 
@@ -656,6 +683,10 @@ cmd_doctor() {
     if [ -f "$UDEV_DEST" ]; then ok "friendly port names installed (/dev/picogremlin-<serial>-…)"
     else hint "friendly port names not installed: ./pg udev install"; fi
   fi
+  local sg; sg="$(pg_serial_group)"
+  if [ -n "$sg" ] && ! id -nG 2>/dev/null | tr ' ' '\n' | grep -qx "$sg"; then
+    hint "your user is not in '$sg' (serial access) — ./pg udev install adds you, or: sudo usermod -aG $sg $USER"
+  fi
 
   echo
   [ "$fail" -eq 0 ] && { info "${B}doctor: OK${Z}"; } || die "doctor found blocking issues (see ✗ above)"
@@ -744,6 +775,7 @@ cmd_install() {
     warn "USB access rule not installed — picotool cannot flash without it"
     if [ "$run_sudo" = 1 ]; then
       cmd_udev install || warn "could not install the udev rules — run ./pg udev install yourself"
+      pg_ensure_serial_group 1 || true
     else
       hint "install it now (needs sudo): ./pg udev install"
     fi
@@ -824,6 +856,7 @@ cmd_udev() {
       sudo udevadm trigger --subsystem-match=tty --action=add
       sudo udevadm trigger --subsystem-match=usb --action=add
       sleep 1
+      pg_ensure_serial_group 1 || true
       cmd_udev status
       ;;
     uninstall)
