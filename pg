@@ -752,7 +752,11 @@ cmd_install() {
   echo
   info "${B}${G}install complete${Z} -> $UF2"
   hint "persist the SDK path:  echo 'export PICO_SDK_PATH=$PICO_SDK_PATH' >> ~/.bashrc"
-  hint "flash the probe:       ./pg flash   (USB access was set up above)"
+  if [ -f "$PICOTOOL_UDEV_DEST" ]; then
+    hint "flash the probe:       ./pg flash"
+  else
+    hint "flash works after one sudo step:  ./pg udev install   then   ./pg flash"
+  fi
   hint "run HIL tests:         ./pg fixture && ./pg fixture-flash && ./pg test"
 }
 
