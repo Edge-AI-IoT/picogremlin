@@ -155,11 +155,19 @@ pg_pkg_install_cmd() {   # the command that installs the build dependencies here
   esac
 }
 
+# libusb dev headers: without them picotool is built WITHOUT USB support, so it
+# cannot flash at all (it only has uf2/info/... commands).
+pg_libusb_ok() {
+  command -v pkg-config >/dev/null 2>&1 && pkg-config --exists libusb-1.0 2>/dev/null && return 0
+  [ -f /usr/include/libusb-1.0/libusb.h ] || [ -f /usr/local/include/libusb-1.0/libusb.h ]
+}
+
 pg_missing_cmds() {      # binaries the build needs
   local c missing=()
-  for c in cmake arm-none-eabi-gcc git python3 patch; do
+  for c in cmake arm-none-eabi-gcc git python3 patch pkg-config; do
     command -v "$c" >/dev/null 2>&1 || missing+=("$c")
   done
+  pg_libusb_ok || missing+=("libusb-1.0 dev headers")
   printf '%s\n' "${missing[@]:-}"
 }
 
@@ -188,10 +196,13 @@ pg_install_deps() {      # $1 = 1 to actually run it
 pg_picotool_ok() {
   [ -n "$PICOTOOL_BIN" ] || return 1
   local v; v="$("$PICOTOOL_BIN" version 2>/dev/null | head -1 || true)"
+  v="$(printf '%s' "$v" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1 || true)"
   case "$v" in
-    2.[3-9]*|[3-9].*) return 0 ;;
+    2.[3-9]*|[3-9].*) ;;
     *) return 1 ;;
   esac
+  # USB flashing needs libusb; a build without it has no `load` command
+  "$PICOTOOL_BIN" help 2>&1 | grep -qE '^[[:space:]]+load[[:space:]]'
 }
 
 pg_build_picotool() {    # $1 = 1 to actually build
@@ -200,7 +211,9 @@ pg_build_picotool() {    # $1 = 1 to actually build
   if [ -x "$dest/bin/picotool" ] && [ -f "$dest/lib/cmake/picotool/picotoolConfig.cmake" ]; then
     PICOTOOL_DIR="$dest/lib/cmake/picotool"
     PICOTOOL_BIN="$dest/bin/picotool"
-    return 0
+    if pg_picotool_ok; then return 0; fi
+    warn "the existing $dest/picotool was built without USB support — rebuilding"
+    rm -rf "$dest" "$src/build"
   fi
   if [ "${1:-0}" != 1 ]; then
     hint "picotool >= 2.3.0 is required (found: ${PICOTOOL_BIN:-none})"
@@ -209,6 +222,11 @@ pg_build_picotool() {    # $1 = 1 to actually build
   fi
   if [ ! -d "$PICO_SDK_PATH" ]; then
     hint "picotool is built against the Pico SDK — run ./pg setup first (or ./pg install)"
+    return 1
+  fi
+  if ! pg_libusb_ok; then
+    warn "libusb development headers are missing — picotool would be built WITHOUT USB support"
+    hint "install them: apt install libusb-1.0-0-dev  /  pacman -S libusb"
     return 1
   fi
   info "Building picotool 2.3.0 into $dest (a couple of minutes)"
@@ -238,12 +256,62 @@ pg_build_picotool() {    # $1 = 1 to actually build
   if [ -x "$dest/bin/picotool" ] && [ -f "$dest/lib/cmake/picotool/picotoolConfig.cmake" ]; then
     PICOTOOL_DIR="$dest/lib/cmake/picotool"
     PICOTOOL_BIN="$dest/bin/picotool"
-    ok "picotool 2.3.0 built"
-    return 0
+    if pg_picotool_ok; then
+      ok "picotool 2.3.0 built (USB support present)"
+      return 0
+    fi
+    bad "picotool was built without USB support — libusb was not found while configuring"
+    hint "install: apt install libusb-1.0-0-dev  /  pacman -S libusb, then: ./pg install --yes"
+    return 1
   fi
   bad "picotool built but the binary was not found"
   hint "looked for $dest/bin/picotool and $dest/lib/cmake/picotool/picotoolConfig.cmake"
   return 1
+}
+
+# Verify the two upstream submodules sit at the commits the superproject records
+# (a pulled repo, or one whose submodules were left behind, otherwise fails in
+# CMake with a confusing pin error). Repairs them when it can; silent when fine.
+# The pinned commit for a submodule, as the firmware build itself expects it.
+pg_expected_submodule() {   # $1 = debugprobe|logicanalyzer
+  local sha
+  sha="$(grep -i "require_submodule_commit" picogremlin/firmware/CMakeLists.txt 2>/dev/null \
+         | grep -i "$1" | grep -oE '[0-9a-f]{40}' | head -1)"
+  [ -n "$sha" ] || sha="$(git ls-tree HEAD -- "$1" 2>/dev/null | awk '{print $3}')"
+  printf '%s' "$sha"
+}
+
+pg_check_submodules() {
+  local path want have
+  git rev-parse --git-dir >/dev/null 2>&1 || {
+    warn "this is not a git checkout — submodules cannot be resolved (use a git clone, not a ZIP)"
+    return 1
+  }
+  for path in debugprobe logicanalyzer; do
+    want="$(pg_expected_submodule "$path")"
+    [ -n "$want" ] || { warn "no pinned commit recorded for $path"; return 1; }
+    have="$(git -C "$path" rev-parse HEAD 2>/dev/null || true)"
+    [ "$have" = "$want" ] && continue
+    warn "$path is at ${have:-<missing>}, expected ${want:0:12}"
+    info "Checking out $path at the pinned commit"
+    git submodule sync -- "$path" >/dev/null 2>&1 || true
+    if [ -e "$path/.git" ]; then
+      git -C "$path" fetch -q origin 2>/dev/null || true
+      git -C "$path" checkout -q "$want" 2>/dev/null || true
+    fi
+    have="$(git -C "$path" rev-parse HEAD 2>/dev/null || true)"
+    if [ "$have" != "$want" ]; then
+      git submodule update --init --force -- "$path" >/dev/null 2>&1 || true
+      have="$(git -C "$path" rev-parse HEAD 2>/dev/null || true)"
+    fi
+    if [ "$have" != "$want" ]; then
+      bad "$path could not be set to $want"
+      hint "fix: git submodule update --init --force $path"
+      return 1
+    fi
+    ok "$path at ${want:0:12}"
+  done
+  return 0
 }
 
 # ---- fix hints ---------------------------------------------------------------
@@ -520,8 +588,13 @@ cmd_doctor() {
     hint "run: ./pg setup   — or point PICO_SDK_PATH at an SDK >= 2.3.0"; fail=1
   fi
 
-  info "picotool (>= 2.3.0 for SDK 2.3.1)"
-  if [ -n "$PICOTOOL_BIN" ]; then ok "$PICOTOOL_BIN ($($PICOTOOL_BIN version 2>/dev/null | head -1))"
+  info "picotool (>= 2.3.0 for SDK 2.3.1, with USB flashing)"
+  if pg_picotool_ok; then
+    ok "$PICOTOOL_BIN ($("$PICOTOOL_BIN" version 2>/dev/null | head -1) — USB supported)"
+  elif [ -n "$PICOTOOL_BIN" ]; then
+    bad "$PICOTOOL_BIN cannot flash over USB (built without libusb)"
+    hint "install the USB headers and rebuild: sudo apt install libusb-1.0-0-dev && ./pg install --yes"
+    hint "(pacman: libusb; or set \$PICOTOOL to a full picotool build)"; fail=1
   else
     bad "picotool not found"
     install_hint picotool picotool picotool picotool
@@ -583,6 +656,7 @@ cmd_setup() {
 require_sdk() {
   sdk_has_usb_reset || die "PICO_SDK_PATH=$PICO_SDK_PATH lacks pico_usb_reset (need pico-sdk >= 2.3.0). Run ./pg setup or ./pg doctor."
   sdk_has_submodules || die "PICO_SDK_PATH=$PICO_SDK_PATH is missing its submodules (tinyusb, …). Fix: git -C $PICO_SDK_PATH submodule update --init --recursive   (or ./pg install)"
+  pg_check_submodules || die "the upstream submodules are not at their pinned commits (see above)"
 }
 
 use_sdk_path() {  # re-point PICO_SDK_PATH (and cmake args) to $1
@@ -606,6 +680,7 @@ cmd_install() {
 
   info "${B}[2/5] Submodules${Z}"
   git submodule update --init --recursive
+  pg_check_submodules || die "the upstream submodules are not at their pinned commits (see above)"
   ok "submodules initialized"
 
   info "${B}[3/5] Pico SDK (2.3.1)${Z}"
@@ -623,7 +698,7 @@ cmd_install() {
   if pg_picotool_ok; then
     ok "picotool $("$PICOTOOL_BIN" version 2>/dev/null | head -1 || true) ($PICOTOOL_BIN)"
   else
-    pg_build_picotool "$yes" || die "picotool >= 2.3.0 is required (see the hint above)"
+    pg_build_picotool "$yes" || die "picotool >= 2.3.0 with USB support is required (see the hint above)"
     PICOTOOL_DIR="$(detect_picotool_dir)"
     PICOTOOL_BIN="$(detect_picotool_bin)"
     cmake_common=(-DPICO_SDK_PATH="$PICO_SDK_PATH")
@@ -753,6 +828,12 @@ pg_flash_one() {
     fi
   fi
 
+  if ! pg_picotool_ok; then
+    bad "the picotool in use cannot flash over USB"
+    hint "it was built without libusb. Fix: sudo apt install libusb-1.0-0-dev && ./pg install --yes"
+    hint "(or set \$PICOTOOL to a full picotool build)"
+    return 1
+  fi
   info "Flashing ${B}$ser${Z} ($mode) with $UF2"
   if "${args[@]}"; then
     for i in $(seq 1 20); do

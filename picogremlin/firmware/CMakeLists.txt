@@ -75,8 +75,10 @@ function(require_submodule_commit SUBMODULE_PATH EXPECTED_COMMIT)
     )
     if (NOT GIT_RESULT EQUAL 0 OR NOT ACTUAL_COMMIT STREQUAL EXPECTED_COMMIT)
         message(FATAL_ERROR
-            "PicoGremlin overlay expects ${SUBMODULE_PATH} at ${EXPECTED_COMMIT}; "
-            "update its patch and this pinned commit together.")
+            "PicoGremlin overlay expects ${SUBMODULE_PATH} at ${EXPECTED_COMMIT}, "
+            "but it is at '${ACTUAL_COMMIT}' (git result ${GIT_RESULT}).\n"
+            "  Fix: git submodule update --init --force ${SUBMODULE_PATH}\n"
+            "  (or run ./pg build / ./pg install, which repair it automatically)")
     endif()
 endfunction()
 
