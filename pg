@@ -357,9 +357,9 @@ pg_install_openocd() {    # $1 = 1 to actually download
   mkdir -p "$(dirname "$PG_OOCD_DIR")"
   tmp="$(dirname "$PG_OOCD_DIR")/.openocd-download.tgz"
   if command -v curl >/dev/null 2>&1; then
-    curl -fL --retry 3 -o "$tmp" "$url" || { bad "download failed"; hint "url: $url"; rm -f "$tmp"; return 1; }
+    curl -fsSL --retry 3 -o "$tmp" "$url" || { bad "download failed"; hint "url: $url"; rm -f "$tmp"; return 1; }
   elif command -v wget >/dev/null 2>&1; then
-    wget -O "$tmp" "$url" || { bad "download failed"; hint "url: $url"; rm -f "$tmp"; return 1; }
+    wget -q -O "$tmp" "$url" || { bad "download failed"; hint "url: $url"; rm -f "$tmp"; return 1; }
   else
     bad "curl or wget is required to fetch OpenOCD"
     return 1
