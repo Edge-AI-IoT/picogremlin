@@ -40,7 +40,8 @@
 #                   for the final production run so every pin is covered.
 #   PICOTOOL_DIR    dir with picotoolConfig.cmake    (default: newest under ~/.pico-sdk/picotool)
 #   PICOTOOL        picotool binary                  (default: from PICOTOOL_DIR or PATH)
-#   OPENOCD         openocd binary                   (default: PATH or ~/.pico-sdk/openocd/*)
+#   OPENOCD         openocd binary (default: an RP2350-capable build under
+#                   ~/.local/share/picogremlin/openocd, ~/.pico-sdk/openocd/*, or PATH)
 #   OPENOCD_SCRIPTS openocd scripts dir              (default: derived from OPENOCD)
 #   PICOGREMLIN_SERIAL  select a specific probe      (default: the only one attached;
 #                       used by ./pg flash and the HIL suites)
@@ -78,6 +79,9 @@ BOARD_FW=pico2_w
 BOARD_FIXTURE=pico2
 BUILD_DIR="${BUILD_DIR:-build}"
 PICO_SDK_PATH="${PICO_SDK_PATH:-$HOME/pico-sdk}"
+# Raspberry Pi's prebuilt OpenOCD (the only builds with RP2350/Pico 2 support).
+PG_OOCD_TAG="v2.3.1-0"
+PG_OOCD_DIR="$HOME/.local/share/picogremlin/openocd/${PG_OOCD_TAG#v}"
 FIXTURE_DIR="tests/hardware/target_fixture"
 UF2="$BUILD_DIR/picogremlin.uf2"
 FIXTURE_ELF="$FIXTURE_DIR/build/target_fixture.elf"
@@ -113,18 +117,46 @@ detect_picotool_bin() {
   fi
   command -v picotool 2>/dev/null || true
 }
-detect_openocd() {
-  if [ -n "${OPENOCD:-}" ]; then echo "$OPENOCD"; return; fi
-  command -v openocd 2>/dev/null && return
-  ls -d "$HOME"/.pico-sdk/openocd/*/openocd 2>/dev/null | sort -V | tail -1 || true
-}
-detect_openocd_scripts() {
-  if [ -n "${OPENOCD_SCRIPTS:-}" ]; then echo "$OPENOCD_SCRIPTS"; return; fi
-  local oocd d cand; oocd="$(detect_openocd)"; [ -z "$oocd" ] && return 0
-  d="$(dirname "$oocd")"
+# The scripts dir that belongs to an openocd binary (empty when it has none).
+pg_oocd_scripts_for() {   # $1 = openocd binary
+  local d cand; d="$(dirname "$1")"
   for cand in "$d/scripts" "$d/../scripts" "$d/../share/openocd/scripts"; do
     [ -d "$cand" ] && { (cd "$cand" && pwd); return; }
   done
+}
+
+# RP2350 (Pico 2) support: the target script must exist. Upstream OpenOCD
+# 0.12.0 — still the newest release upstream, so every distribution package is
+# that one — predates the Pico 2 and cannot debug it at all.
+pg_oocd_has_rp2350() {    # $1 = openocd binary, $2 = scripts dir (may be empty)
+  [ -x "${1:-}" ] || return 1
+  local d t
+  for d in "${2:-}" "$(pg_oocd_scripts_for "$1")" \
+           "/usr/share/openocd/scripts" "/usr/local/share/openocd/scripts"; do
+    [ -n "$d" ] && [ -f "$d/target/rp2350.cfg" ] && return 0
+  done
+  return 1
+}
+
+detect_openocd() {
+  if [ -n "${OPENOCD:-}" ]; then echo "$OPENOCD"; return; fi
+  local b best=""
+  # an RP2350-capable build wins wherever it is; fall back to any openocd
+  for b in "$HOME"/.local/share/picogremlin/openocd/*/openocd \
+           "$HOME"/.pico-sdk/openocd/*/openocd \
+           "$HOME"/.local/opt/openocd*/openocd \
+           /usr/local/bin/openocd \
+           "$(command -v openocd 2>/dev/null || true)"; do
+    [ -n "$b" ] && [ -x "$b" ] || continue
+    [ -n "$best" ] || best="$b"
+    if pg_oocd_has_rp2350 "$b" ""; then echo "$b"; return; fi
+  done
+  [ -n "$best" ] && echo "$best"
+}
+detect_openocd_scripts() {
+  if [ -n "${OPENOCD_SCRIPTS:-}" ]; then echo "$OPENOCD_SCRIPTS"; return; fi
+  local oocd; oocd="$(detect_openocd)"; [ -z "$oocd" ] && return 0
+  pg_oocd_scripts_for "$oocd"
 }
 
 PICOTOOL_DIR="$(detect_picotool_dir)"
@@ -162,13 +194,13 @@ pg_libusb_ok() {
   [ -f /usr/include/libusb-1.0/libusb.h ] || [ -f /usr/local/include/libusb-1.0/libusb.h ]
 }
 
-pg_tests_install_cmd() {   # optional: OpenOCD (SWD tests) + a cross GDB
+pg_tests_install_cmd() {   # optional: a cross GDB + the runtime libs OpenOCD needs
   local sudo=""
   [ "$(id -u)" = 0 ] || sudo="sudo "
   case "$PM" in
-    pacman) echo "${sudo}pacman -S --needed openocd arm-none-eabi-gdb" ;;
-    apt-get) echo "${sudo}apt-get install -y openocd gdb-multiarch" ;;
-    dnf)    echo "${sudo}dnf install -y openocd arm-none-eabi-gdb" ;;
+    pacman) echo "${sudo}pacman -S --needed arm-none-eabi-gdb libusb hidapi libftdi" ;;
+    apt-get) echo "${sudo}apt-get install -y gdb-multiarch libusb-1.0-0 libhidapi-hidraw0 libftdi1-2" ;;
+    dnf)    echo "${sudo}dnf install -y arm-none-eabi-gdb libusb hidapi libftdi" ;;
     *)      echo "" ;;
   esac
 }
@@ -278,6 +310,98 @@ pg_build_picotool() {    # $1 = 1 to actually build
   bad "picotool built but the binary was not found"
   hint "looked for $dest/bin/picotool and $dest/lib/cmake/picotool/picotoolConfig.cmake"
   return 1
+}
+
+# ---- OpenOCD with RP2350 support --------------------------------------------
+# Every distribution ships OpenOCD 0.12.0, the newest upstream release, which
+# predates the Pico 2: it fails with "Can't find target/rp2350.cfg". Raspberry Pi
+# publishes a prebuilt RP2350-capable build; fetch that (no sudo, ~2 MB).
+pg_oocd_asset() {         # prints "<asset> <sha256>" for this architecture
+  case "$(uname -m)" in
+    x86_64|amd64)   echo "openocd-0.12.0+dev-x86_64-lin.tar.gz 7b2ad4bb310356c7e50c17d0a813f7f803765ea4a0610a2191909767835f3b0d" ;;
+    aarch64|arm64)  echo "openocd-0.12.0+dev-aarch64-lin.tar.gz 7b2d56d74ca27485bfc5a72fd59ac6684877a41e09abddcc18475cc9291adff5" ;;
+    *) return 1 ;;
+  esac
+}
+
+pg_oocd_missing_libs() {  # runtime libs the prebuilt needs, missing ones only
+  local l missing=""
+  command -v ldd >/dev/null 2>&1 || return 0
+  for l in libusb-1.0.so.0 libhidapi-hidraw.so.0 libftdi1.so.2; do
+    ldd "$PG_OOCD_DIR/openocd" 2>/dev/null | grep -q "$l =>" || missing="$missing $l"
+  done
+  printf '%s' "$missing"
+}
+
+pg_install_openocd() {    # $1 = 1 to actually download
+  if [ -x "$PG_OOCD_DIR/openocd" ] && [ -f "$PG_OOCD_DIR/scripts/target/rp2350.cfg" ]; then
+    OPENOCD_BIN="$PG_OOCD_DIR/openocd"
+    OPENOCD_SCR="$PG_OOCD_DIR/scripts"
+    export OPENOCD="$OPENOCD_BIN" OPENOCD_SCRIPTS="$OPENOCD_SCR"
+    return 0
+  fi
+  if [ "${1:-0}" != 1 ]; then
+    hint "Pico 2 (RP2350) SWD needs Raspberry Pi's OpenOCD; none with target/rp2350.cfg was found"
+    hint "or:  ./pg install --with-tests   (downloads it to $PG_OOCD_DIR — no sudo)"
+    return 1
+  fi
+  local line asset sha url tmp
+  line="$(pg_oocd_asset)" || {
+    bad "no prebuilt RP2350 OpenOCD for this architecture ($(uname -m))"
+    hint "build it from source (https://github.com/raspberrypi/openocd) or set \$OPENOCD"
+    return 1
+  }
+  asset="${line% *}"; sha="${line##* }"
+  url="https://github.com/raspberrypi/pico-sdk-tools/releases/download/$PG_OOCD_TAG/${asset//+/%2B}"
+  info "Downloading RP2350-capable OpenOCD ($PG_OOCD_TAG)"
+  mkdir -p "$(dirname "$PG_OOCD_DIR")"
+  tmp="$(dirname "$PG_OOCD_DIR")/.openocd-download.tgz"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fL --retry 3 -o "$tmp" "$url" || { bad "download failed"; hint "url: $url"; rm -f "$tmp"; return 1; }
+  elif command -v wget >/dev/null 2>&1; then
+    wget -O "$tmp" "$url" || { bad "download failed"; hint "url: $url"; rm -f "$tmp"; return 1; }
+  else
+    bad "curl or wget is required to fetch OpenOCD"
+    return 1
+  fi
+  local got; got="$(sha256sum "$tmp" | cut -d' ' -f1)"
+  if [ "$got" != "$sha" ]; then
+    bad "OpenOCD download checksum mismatch"
+    hint "expected $sha"
+    hint "got      $got"
+    rm -f "$tmp"
+    return 1
+  fi
+  rm -rf "$PG_OOCD_DIR"
+  mkdir -p "$PG_OOCD_DIR"
+  tar -xzf "$tmp" -C "$PG_OOCD_DIR" || { bad "could not extract the OpenOCD archive"; return 1; }
+  rm -f "$tmp"
+  if [ ! -x "$PG_OOCD_DIR/openocd" ] || [ ! -f "$PG_OOCD_DIR/scripts/target/rp2350.cfg" ]; then
+    bad "the OpenOCD archive did not contain openocd + scripts/target/rp2350.cfg"
+    hint "looked in $PG_OOCD_DIR"
+    return 1
+  fi
+  OPENOCD_BIN="$PG_OOCD_DIR/openocd"
+  OPENOCD_SCR="$PG_OOCD_DIR/scripts"
+  export OPENOCD="$OPENOCD_BIN" OPENOCD_SCRIPTS="$OPENOCD_SCR"
+  if [ -n "$(pg_oocd_missing_libs)" ]; then
+    warn "this OpenOCD needs libraries that are not installed:$(pg_oocd_missing_libs)"
+    hint "install: apt install libusb-1.0-0 libhidapi-hidraw0 libftdi1-2   /   pacman -S libusb hidapi libftdi"
+    return 1
+  fi
+  if ! "$OPENOCD_BIN" --version >/dev/null 2>&1; then
+    bad "the downloaded OpenOCD does not run on this system (glibc too old?)"
+    hint "build it from source instead: https://github.com/raspberrypi/openocd"
+    return 1
+  fi
+  ok "OpenOCD with RP2350 support ($("$OPENOCD_BIN" --version 2>/dev/null | head -1 | sed 's/Open On-Chip Debugger //'))"
+}
+
+pg_refresh_openocd() {
+  OPENOCD_BIN="$(detect_openocd)"
+  OPENOCD_SCR="$(detect_openocd_scripts)"
+  [ -n "$OPENOCD_SCR" ] && export OPENOCD_SCRIPTS="$OPENOCD_SCR"
+  [ -n "$OPENOCD_BIN" ] && export OPENOCD="$OPENOCD_BIN"
 }
 
 # Verify the two upstream submodules sit at the commits the superproject records
@@ -649,7 +773,12 @@ cmd_doctor() {
 
   info "OpenOCD (for target flashing / SWD tests)"
   if [ -n "$OPENOCD_BIN" ]; then ok "$OPENOCD_BIN"
-  else warn "openocd not found (flash/test SWD will fail)"; install_hint openocd openocd openocd open-ocd; hint "or set \$OPENOCD to a Raspberry Pi OpenOCD build with target/rp2350.cfg"; fi
+  else warn "openocd not found (SWD flashing/tests will fail)"; hint "install an RP2350-capable build: ./pg install --with-tests"; fi
+  if [ -n "$OPENOCD_BIN" ] && ! pg_oocd_has_rp2350 "$OPENOCD_BIN" "$OPENOCD_SCR"; then
+    warn "this OpenOCD has no target/rp2350.cfg — it cannot debug a Pico 2 (RP2350)"
+    hint "distribution OpenOCD is 0.12.0 and predates the Pico 2; fix: ./pg install --with-tests"
+    hint "(downloads Raspberry Pi's build to $PG_OOCD_DIR — no sudo)"
+  fi
   if [ -n "$OPENOCD_SCR" ]; then ok "scripts = $OPENOCD_SCR"
   else warn "OPENOCD_SCRIPTS not resolved (relying on openocd's built-in search path)"; hint "set \$OPENOCD_SCRIPTS to the openocd scripts dir if target/rp2350.cfg is not found"; fi
 
@@ -735,12 +864,18 @@ cmd_install() {
   if [ "$with_tests" = 1 ]; then
     local tcmd; tcmd="$(pg_tests_install_cmd)"
     if [ -z "$tcmd" ]; then
-      hint "install OpenOCD + a cross GDB with your package manager (for ./pg test)"
+      hint "install a cross GDB with your package manager (for ./pg test)"
     elif [ "$run_sudo" = 1 ]; then
-      info "Installing test tools (OpenOCD, cross GDB)"
-      eval "$tcmd" || warn "test-tool install failed — ./pg test will need openocd/gdb"
+      info "Installing test tools (cross GDB, OpenOCD runtime libraries)"
+      eval "$tcmd" || warn "test-tool install failed — ./pg test may need gdb/openocd libs"
     else
       hint "for the hardware tests: $tcmd"
+    fi
+    # The distribution OpenOCD cannot debug a Pico 2 (no target/rp2350.cfg), so
+    # fetch Raspberry Pi's build unless an RP2350-capable one is already present.
+    if ! pg_oocd_has_rp2350 "$OPENOCD_BIN" "$OPENOCD_SCR"; then
+      pg_install_openocd "$run_sudo" || warn "SWD checks need an RP2350-capable OpenOCD (see the hint above)"
+      pg_refresh_openocd
     fi
   fi
 
@@ -1036,12 +1171,18 @@ pg_flash_result() {  # $1 boards, $2 failed
 
 # quick SWD reachability check through the selected probe
 # (needs PICOGREMLIN_SERIAL exported for adapter selection)
+# $1 = optional log file that receives OpenOCD's own output
 pg_swd_ready() {
   [ -n "$OPENOCD_BIN" ] || return 1
   local args=("$OPENOCD_BIN")
   [ -n "$OPENOCD_SCR" ] && args+=(-s "$OPENOCD_SCR")
   args+=(-f tests/hardware/pg_target_single.cfg -c "init" -c "reset halt" -c "shutdown")
-  "${args[@]}" >/dev/null 2>&1
+  if [ -n "${1:-}" ]; then
+    mkdir -p "$(dirname "$1")"
+    "${args[@]}" >"$1" 2>&1
+  else
+    "${args[@]}" >/dev/null 2>&1
+  fi
 }
 
 # refuse to run while another OpenOCD server holds the probe
@@ -1184,18 +1325,36 @@ cmd_qualify() {
   export PICOGREMLIN_SERIAL="$PG_SER"
   if [ -z "$OPENOCD_BIN" ]; then
     die "qualify needs OpenOCD for the SWD jig check, but it is not installed.
-  install it:  ./pg install --with-tests        (OpenOCD + cross GDB)
-  or:          sudo apt install openocd gdb-multiarch   /   sudo pacman -S openocd
+  install it:  ./pg install --with-tests
+The probe itself is fine — ./pg flash already verified it."
+  fi
+  if ! pg_oocd_has_rp2350 "$OPENOCD_BIN" "$OPENOCD_SCR"; then
+    die "the OpenOCD on this machine cannot debug a Pico 2 (RP2350).
+  found: $OPENOCD_BIN
+  problem: no target/rp2350.cfg — upstream 0.12.0 (what every distribution
+           packages) predates the Pico 2, so it fails before reaching the target.
+  fix:  ./pg install --with-tests     (downloads Raspberry Pi's build, no sudo)
+  or point \$OPENOCD/\$OPENOCD_SCRIPTS at an RP2350-capable build.
 The probe itself is fine — ./pg flash already verified it."
   fi
   info "Jig check: SWD through $PG_SER"
-  if pg_swd_ready; then ok "target fixture answers over SWD"
+  local swdlog="logs/swd-check.log"
+  if pg_swd_ready "$swdlog"; then ok "target fixture answers over SWD"
   else
-    die "the target fixture does not answer over SWD. Check:
+    if [ -s "$swdlog" ]; then
+      info "OpenOCD reported:"
+      grep -E 'Error|error|no target|Cannot|could not' "$swdlog" 2>/dev/null | head -4 | sed 's/^/      /' || true
+      tail -3 "$swdlog" | sed 's/^/      /' >&2 || true
+    else
+      info "OpenOCD produced no output (see $swdlog)"
+    fi
+    die "the probe could not reach a target over SWD. Check:
   - is a target board wired to the probe?  SWCLK = GP23, SWDIO = GP29, plus 3V3 and GND
-  - is that target powered?
-  - is our fixture programmed on it?  ./pg fixture && ./pg fixture-flash
-then rerun: ./pg qualify --no-flash   (or just ./pg flash for the probe alone)"
+  - is that target powered (the probe does not power it)?
+  - is the wiring on the right pins? GP23/GP29 are not adjacent
+Our fixture firmware is NOT needed for this step — any powered RP2350 works.
+Once SWD answers: ./pg fixture && ./pg fixture-flash, then ./pg qualify --no-flash
+(the probe alone is already verified: ./pg flash)"
   fi
 
   local qlog="logs/qualify-$PG_SER.log" rc=0
@@ -1271,6 +1430,8 @@ cmd_fixture() {
 cmd_fixture_flash() {
   [ -f "$FIXTURE_ELF" ] || die "$FIXTURE_ELF not found — run ./pg fixture first"
   [ -n "$OPENOCD_BIN" ] || die "openocd not found (set \$OPENOCD)"
+  pg_oocd_has_rp2350 "$OPENOCD_BIN" "$OPENOCD_SCR" || \
+    die "$OPENOCD_BIN has no target/rp2350.cfg — it cannot program a Pico 2. Run: ./pg install --with-tests"
   info "Programming fixture onto target via SWD @100 kHz"
   local args=("$OPENOCD_BIN")
   [ -n "$OPENOCD_SCR" ] && args+=(-s "$OPENOCD_SCR")
