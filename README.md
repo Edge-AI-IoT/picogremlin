@@ -106,7 +106,7 @@ sudo pacman -S --needed git cmake ninja python base-devel pkgconf \
 | `cmake` | 3.13 | plus `make` or `ninja` |
 | `python3` | 3.9+ | tests and the host tools |
 | `picotool` | **2.3.0** | the distro package may be older — `./pg install --yes` builds 2.3.0 locally |
-| `openocd` | 0.12+ with RP2350 | only for the hardware tests (`./pg test`); not needed to build or flash |
+| `openocd` | **with RP2350 support** | only for the hardware tests (`./pg test`). The distro package is 0.12.0 and **cannot debug a Pico 2** (no `target/rp2350.cfg`) — `./pg install --with-tests` downloads Raspberry Pi's build instead, no sudo |
 
 Verify:
 ```bash
@@ -349,6 +349,12 @@ openocd -f interface/cmsis-dap.cfg -f target/rp2350.cfg \
   -c "program build/picogremlin.elf verify reset exit"
 ```
 
+Your distro's `openocd` cannot do this: every distribution packages 0.12.0, the
+newest upstream release, which predates the RP2350 and fails with
+`Can't find target/rp2350.cfg`. Use Raspberry Pi's build — `./pg install
+--with-tests` fetches it into `~/.local/share/picogremlin/openocd/` (add that
+directory to `PATH`, or pass `-s` with its `scripts/` dir).
+
 ---
 
 ## Verify after flashing
@@ -358,6 +364,7 @@ openocd -f interface/cmsis-dap.cfg -f target/rp2350.cfg \
 lsusb -d 2e8a:0009 -v | grep -E "bNumInterfaces|bInterfaceClass|iInterface"
 
 # CMSIS-DAP: connect to a target over SWD
+# (needs an RP2350-capable openocd — see Method C above)
 openocd -f interface/cmsis-dap.cfg -f target/rp2350.cfg -c "init; reset halt; exit"
 
 # UART bridge: open a serial terminal to the target
